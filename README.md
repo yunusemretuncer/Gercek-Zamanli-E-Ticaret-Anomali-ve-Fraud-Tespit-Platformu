@@ -1,91 +1,94 @@
 # 🛡 Fraud Detection Platform
 
-Gerçek zamanlı işlem izleme ve anomali tespit sistemi. E-ticaret platformlarında gerçekleşen ödeme işlemlerini analiz ederek şüpheli davranışları tespit eder, canlı dashboard üzerinden görselleştirir ve AI ajanları için MCP arayüzü sunar.
+[![CI](https://github.com/yunusemretuncer/Gercek-Zamanli-E-Ticaret-Anomali-ve-Fraud-Tespit-Platformu/actions/workflows/ci.yml/badge.svg)](https://github.com/yunusemretuncer/Gercek-Zamanli-E-Ticaret-Anomali-ve-Fraud-Tespit-Platformu/actions/workflows/ci.yml)
 
----
+Gerçek zamanlı işlem izleme ve anomali tespit sistemi. E-ticaret ödeme işlemlerini olay tabanlı bir mimariyle analiz eder, şüpheli davranışları işaretler, canlı dashboard'da gösterir ve AI ajanları için bir MCP arayüzü sunar.
 
-## 📋 İçindekiler
+- **Olay tabanlı işleme:** FastAPI → RabbitMQ → Worker, sonuçlar WebSocket ile dashboard'a
+- **Kural motoru:** Redis üzerinde kayan pencerelerle hız, tutar ve konum kontrolü
+- **Kubernetes:** Helm chart, nginx Ingress, StatefulSet'ler ve API için HPA
+- **İzleme ve yük testi:** Prometheus, Grafana ve k6
 
-- [Proje Amacı](#proje-amacı)
+## İçindekiler
+
 - [Sistem Mimarisi](#sistem-mimarisi)
-- [Teknoloji Seçimleri](#teknoloji-seçimleri)
 - [Anomali Tespit Mantığı](#anomali-tespit-mantığı)
-- [Kurulum](#kurulum)
-- [Kullanım Rehberi](#kullanım-rehberi)
-- [API Dokümantasyonu](#api-dokümantasyonu)
-- [MCP Dokümantasyonu](#mcp-dokümantasyonu)
-- [Script Kullanımı](#script-kullanımı)
+- [Teknoloji Seçimleri](#teknoloji-seçimleri)
+- [Proje Yapısı](#proje-yapısı)
+- [Kurulum: Kubernetes](#kurulum-kubernetes)
+- [Kurulum: Docker Compose](#kurulum-docker-compose)
+- [Kullanım](#kullanım)
+- [Yük Testi ve Otomatik Ölçekleme](#yük-testi-ve-otomatik-ölçekleme)
+- [Metrikler ve Grafana](#metrikler-ve-grafana)
+- [API](#api)
+- [MCP Server](#mcp-server)
+- [CI](#ci)
+- [Bilinen Sınırlamalar](#bilinen-sınırlamalar)
 - [Sorun Giderme](#sorun-giderme)
-
----
-
-## Proje Amacı
-
-Bu platform üç temel ihtiyacı karşılar:
-
-1. **Gerçek zamanlı tespit** — İşlem veritabanına düşmeden önce anomali kuralları çalıştırılır
-2. **Canlı izleme** — WebSocket üzerinden anlık fraud alertleri dashboard'a iletilir
-3. **AI entegrasyonu** — MCP Server sayesinde AI ajanları sistemi sorgulayabilir
 
 ---
 
 ## Sistem Mimarisi
 
+```mermaid
+flowchart LR
+    Client([Client / Script]) -->|POST /transactions| API
+    Dashboard[React Dashboard] -->|REST, 3 sn'de bir| API
+    API -->|WebSocket: fraud alarmı| Dashboard
+
+    API[API<br/>FastAPI] -->|INSERT / SELECT| PG[(PostgreSQL)]
+    API -->|transaction.created| MQ{{RabbitMQ<br/>fraud.events}}
+    MQ -->|transactions_queue| Worker[Worker<br/>Kural motoru]
+    Worker -->|fraud.detected| MQ
+    MQ -->|fraud_alerts_queue| API
+
+    Worker -->|kullanıcı state'i| Redis[(Redis)]
+    Worker -->|is_fraud güncelle| PG
+
+    Agent([AI ajanı]) -->|stdio| MCP[MCP Server]
+    MCP --> PG
+    MCP --> Redis
 ```
-┌─────────┐    POST /transactions     ┌──────────┐
-│ Client  │ ─────────────────────────▶│   API    │
-└─────────┘                           │ (FastAPI)│
-     ▲                                └────┬─────┘
-     │ WebSocket                           │ transaction.created
-     │ fraud alertleri                     ▼
-     │                              ┌──────────────┐
-     │                              │  RabbitMQ    │
-     │                              │ fraud.events │
-     │                              └──┬────────┬──┘
-     │                                 │        │
-     │                    tx.created   │        │ fraud.detected
-     │                                 ▼        │
-     │                          ┌──────────┐    │
-     │                          │  Worker  │────┘
-     │                          │  (rules) │
-     │                          └──┬────┬──┘
-     │                             │    │
-     │                             ▼    ▼
-     │                       ┌─────┐  ┌────────┐
-     │                       │Redis│  │Postgres│
-     │                       └─────┘  └────────┘
-     │                                    ▲
-     └────────────────────────────────────┘
-              WebSocket + REST reads
-                      ▲
-               ┌──────────────┐
-               │  MCP Server  │
-               │  (AI tools)  │
-               └──────────────┘
-```
+
+### Veri akışı
+
+1. Client, `POST /transactions` ile işlemi gönderir.
+2. API işlemi `is_fraud = false` olarak PostgreSQL'e yazar ve commit eder.
+3. API, `transaction.created` olayını RabbitMQ'ya yayınlar ve client'a `201` döner.
+4. Worker olayı `transactions_queue`'dan alır, Redis'teki kullanıcı state'iyle kuralları çalıştırır.
+5. Worker, PostgreSQL'deki `is_fraud` alanını günceller.
+6. Sonuç fraud ise Worker `fraud.detected` yayınlar, API bunu WebSocket ile dashboard'a iletir.
+
+Tespit asenkrondur: `POST` yanıtındaki `is_fraud` her zaman `false` gelir, kesin sonuç Worker işlemi değerlendirdikten sonra oluşur.
 
 ### Servisler
 
-| Servis | Görev | Port |
-|--------|-------|------|
-| **API** | HTTP ingestion, WebSocket, fraud alert consumer | 8000 |
-| **Worker** | Fraud kural motoru, Redis state, Postgres güncelleme | — |
-| **MCP Server** | AI ajan araçları (get_recent_frauds, check_user_status) | — |
-| **Frontend** | React dashboard, canlı feed, grafikler | 3000 |
-| **PostgreSQL** | İşlem ledger'ı | 5432 |
-| **RabbitMQ** | Asenkron mesajlaşma | 5672 / 15672 |
-| **Redis** | Kullanıcı bazlı davranış state'i | 6379 |
+| Servis | Görev | Compose portu | Kubernetes kaynağı |
+|--------|-------|---------------|--------------------|
+| **api** | İşlem kabulü, sorgular, WebSocket, metrikler | 8000 | Deployment + HPA (2–10 pod) |
+| **worker** | Kural motoru | — | Deployment |
+| **mcp** | AI ajan araçları | — (stdio) | Deployment |
+| **frontend** | React dashboard (nginx) | 3000 | Deployment |
+| **db** | PostgreSQL, işlem kayıtları | 5432 | StatefulSet + PVC |
+| **rabbitmq** | Mesajlaşma, yönetim arayüzü | 5672 / 15672 | StatefulSet + PVC |
+| **redis** | Kullanıcı davranış state'i | 6379 | StatefulSet + PVC |
+| **prometheus** | Metrik toplama | 9090 | — |
+| **grafana** | Metrik dashboard'u | 3001 | — |
 
-### Veri Akışı
+---
 
-1. Client → `POST /transactions` → API
-2. API → Postgres'e yazar (commit)
-3. API → RabbitMQ'ya `transaction.created` publish eder
-4. Worker → `transactions_queue`'dan tüketir
-5. Worker → Redis'ten kullanıcı state'ini okur, kuralları uygular
-6. Worker → Postgres'te `is_fraud` günceller
-7. Worker → Fraud ise `fraud.detected` publish eder
-8. API → `fraud_alerts_queue`'dan tüketir → WebSocket ile frontend'e iletir
+## Anomali Tespit Mantığı
+
+Bir işlem aşağıdaki **3 kuraldan en az 2'sini** ihlal ederse fraud olarak işaretlenir.
+
+| Kural | İhlal koşulu | Redis yapısı |
+|-------|--------------|--------------|
+| **Velocity** | Aynı kullanıcıdan 60 saniyede 5'ten fazla işlem | `velocity:{user_id}` — Sorted Set |
+| **Amount** | Tutar, son 24 saatteki ortalamanın 3 katından fazla | `amt24h:{user_id}` — Sorted Set |
+| **Location** | Önceki işlemin konumundan bu konuma ulaşmak 900 km/h'ten fazla hız gerektiriyor | `lastloc:{user_id}` — Hash |
+
+- **Amount:** Ortalama, mevcut işlem eklenmeden önceki pencereden hesaplanır. Geçmişi olmayan kullanıcıda kural ateşlenmez.
+- **Location:** Mesafe Haversine formülüyle bulunur. Koordinatlar sabit bir tablodan gelir: Istanbul, Ankara, Izmir, Antalya, Bursa, London, Paris, Berlin, New York, Tokyo, Dubai, Moscow. Listede olmayan şehirlerde kural ateşlenmez.
 
 ---
 
@@ -93,128 +96,239 @@ Bu platform üç temel ihtiyacı karşılar:
 
 | Katman | Tercih | Gerekçe |
 |--------|--------|---------|
-| Backend | Python 3.12 + FastAPI | Async desteği, otomatik OpenAPI dokümantasyonu |
-| Mesajlaşma | RabbitMQ | Topic exchange ile esnek routing, güvenilir delivery |
-| Veritabanı | PostgreSQL 16 | ACID garantisi, UUID desteği, güçlü tip sistemi |
-| Cache | Redis 7 | Sorted set ile sliding window, sub-millisecond okuma |
-| Frontend | React + Recharts | Komponent mimarisi, WebSocket entegrasyonu |
-| Container | Docker + Compose | Tek komutla tam sistem ayağa kaldırma |
-| ORM | SQLAlchemy 2.0 | Typed `Mapped[]` API, psycopg 3 uyumu |
-| Broker client | pika (sync) | Worker için yeterli, thread-safe lock ile API'de kullanılabilir |
-
-### Cache Yönetimi Kararları
-
-Redis üç ayrı yapı ile kullanılır:
-
-- **`velocity:{user_id}`** → Sorted Set. Score = Unix timestamp, value = tx_id. `ZREMRANGEBYSCORE` ile pencere dışı kayıtlar temizlenir. O(log N) kompleksite.
-- **`amt24h:{user_id}`** → Sorted Set. Mevcut transaction eklenmeden önce 24 saatlik penceredeki tutarların ortalaması hesaplanır. Ortalama her işlemde güncellenmez — pencere snapshot'ı alınır.
-- **`lastloc:{user_id}`** → Hash. Son bilinen konum ve timestamp. Haversine mesafesi + süre ile imkansız seyahat tespiti yapılır.
+| Backend | Python 3.12, FastAPI | Async desteği, otomatik OpenAPI dokümantasyonu |
+| Mesajlaşma | RabbitMQ 3.13 | Topic exchange ile esnek routing, kalıcı kuyruklar |
+| Veritabanı | PostgreSQL 16, SQLAlchemy 2.0 | ACID garantisi, tip güvenli modeller |
+| State | Redis 7 | Sorted Set ile verimli kayan pencere |
+| Frontend | React 19, Vite, Recharts | Komponent mimarisi, hazır grafikler |
+| Orkestrasyon | Kubernetes, Helm | Tekrarlanabilir kurulum, otomatik ölçekleme |
+| İzleme | Prometheus, Grafana | Metrik toplama ve görselleştirme |
+| Yük testi | k6 | Kademeli yük senaryoları |
 
 ---
 
-## Anomali Tespit Mantığı
+## Proje Yapısı
 
-Bir işlem, aşağıdaki **3 kuraldan en az 2'sini** ihlal ederse fraud olarak işaretlenir.
-
-### Kural 1 — Velocity (Hız)
-Aynı kullanıcıdan son **60 saniye** içinde **5'ten fazla** işlem gelirse ihlal.
-
-### Kural 2 — Amount (Tutar)
-İşlem tutarı, kullanıcının son **24 saatteki ortalama** tutarının **3 katından** fazlaysa ihlal. Geçmişi olmayan kullanıcı için bu kural ateşlenmez.
-
-### Kural 3 — Location (Konum)
-Ardışık iki işlem arasındaki fiziksel mesafeyi katetmek için gereken minimum süre, gerçek süreyi aşıyorsa ihlal. Maksimum hız: **900 km/h** (uçak).
-
-### Fraud Tespit Edildiğinde
-- Postgres'te `is_fraud = true` set edilir
-- `fraud.detected` eventi RabbitMQ'ya publish edilir
-- API WebSocket üzerinden frontend'e iletir
-- Dashboard'da kırmızı olarak işaretlenir
-
----
-
-## Kurulum
-
-### Gereksinimler
-
-- Docker Desktop (Windows/Mac) veya Docker Engine (Linux)
-- Git
-
-### Hızlı Başlangıç
-
-```bash
-# Repoyu klonla
-git clone <repo-url>
-cd fraud-detection
-
-# Sistemi ayağa kaldır
-docker compose up --build
+```
+├── backend/
+│   ├── api/            # FastAPI servisi
+│   ├── worker/         # Kural motoru (app/rules/)
+│   ├── mcp/            # MCP server
+│   └── shared/         # Ortak config, DB, model, şema ve mesajlaşma kodu
+├── frontend/           # React dashboard
+├── fraud-app/          # Helm chart
+├── monitoring/         # Prometheus ve Grafana yapılandırması
+├── .github/workflows/  # CI
+├── docker-compose.yml
+├── start-local.sh      # Minikube erişimini hazırlar
+├── manual-input.sh     # Tek işlem gönderir
+├── auto-test.sh        # Rastgele işlem ve anomali üretir
+└── load-test.js        # k6 yük testi
 ```
 
-Servisler hazır olduğunda:
+---
+
+## Kurulum: Kubernetes
+
+Uygulamanın tamamı, dashboard dahil, bu yolla çalışır.
+
+**Gereksinimler:** Docker, Minikube, kubectl, Helm 3
+
+```bash
+git clone https://github.com/yunusemretuncer/Gercek-Zamanli-E-Ticaret-Anomali-ve-Fraud-Tespit-Platformu.git
+cd Gercek-Zamanli-E-Ticaret-Anomali-ve-Fraud-Tespit-Platformu
+```
+
+**1. Cluster'ı ve eklentileri hazırla**
+
+```bash
+minikube start
+minikube addons enable ingress
+minikube addons enable metrics-server   # HPA için gerekli
+```
+
+**2. İmajları Minikube içinde derle**
+
+```bash
+eval $(minikube docker-env)
+
+docker build -t fraud-api:latest      -f backend/api/Dockerfile    backend
+docker build -t fraud-worker:latest   -f backend/worker/Dockerfile backend
+docker build -t fraud-frontend:latest frontend
+docker build -t gercek-zamanli-e-ticaret-anomali-ve-fraud-tespit-platformu-mcp:latest \
+  -f backend/mcp/Dockerfile backend
+```
+
+**3. Chart'ı kur**
+
+```bash
+helm install fraud ./fraud-app
+kubectl get pods -w
+```
+
+API, PostgreSQL hazır olana kadar birkaç kez yeniden başlayabilir.
+
+**4. Erişimi aç**
+
+```bash
+./start-local.sh
+```
+
+Script, ingress controller'ı `LoadBalancer` yapar, `minikube tunnel` başlatır ve `/etc/hosts` dosyasına `127.0.0.1 fraud.deneme` kaydını ekler (sudo ister).
 
 | Arayüz | URL |
 |--------|-----|
-| Dashboard | http://localhost:3000 |
-| API Swagger | http://localhost:8000/docs |
-| RabbitMQ UI | http://localhost:15672 (guest/guest) |
+| Dashboard | http://fraud.deneme |
+| Swagger | http://fraud.deneme/api/docs |
+| WebSocket | ws://fraud.deneme/ws/transactions |
 
-### Sistemi Durdurma
+### Ingress yönlendirmesi
+
+| Path | Hedef | Not |
+|------|-------|-----|
+| `/` | frontend | |
+| `/api/...` | api | `/api` öneki kaldırılarak iletilir |
+| `/ws/...` | api | Path değiştirilmez |
+
+### Yapılandırma
+
+İmaj, replika, port, disk ve host ayarları `fraud-app/values.yaml` dosyasındadır:
 
 ```bash
-# Servisleri durdur
-docker compose down
+helm upgrade fraud ./fraud-app --set worker.replicas=2
+```
 
-# Veritabanı dahil her şeyi temizle
-docker compose down -v
+`ingress.host.name` değerini değiştirirsen `start-local.sh`, `manual-input.sh`, `auto-test.sh` ve `load-test.js` içindeki host'u da güncelle.
+
+### Kaldırma
+
+```bash
+helm uninstall fraud
+kubectl delete pvc --all   # Dikkat: aktif namespace'teki tüm PVC'leri ve verilerini siler
 ```
 
 ---
 
-## Kullanım Rehberi
+## Kurulum: Docker Compose
+
+Backend servisleri ile Prometheus ve Grafana için uygundur. Dashboard bu yolla şu an veri alamaz, bkz. [Bilinen Sınırlamalar](#bilinen-sınırlamalar).
+
+```bash
+docker compose up --build -d
+```
+
+| Arayüz | URL | Giriş |
+|--------|-----|-------|
+| Swagger | http://localhost:8000/docs | — |
+| RabbitMQ | http://localhost:15672 | guest / guest |
+| Prometheus | http://localhost:9090 | — |
+| Grafana | http://localhost:3001 | admin / admin |
+
+Kullanıcı adı ve şifreler proje kökündeki `.env` dosyasıyla değiştirilebilir. Varsayılanlar:
+
+```dotenv
+POSTGRES_USER=fraud
+POSTGRES_PASSWORD=fraud
+POSTGRES_DB=fraud_db
+RABBITMQ_USER=guest
+RABBITMQ_PASSWORD=guest
+```
+
+```bash
+docker compose down      # Durdur
+docker compose down -v   # Durdur ve tüm verileri sil
+```
+
+---
+
+## Kullanım
 
 ### Dashboard
 
-`http://localhost:3000` adresinde şunları görebilirsiniz:
+- **Stat kartları:** Toplam işlem, fraud sayısı ve oranı (son 500 işlem üzerinden)
+- **Fraud oranı grafiği:** Son 5 dakika, 15 saniyelik dilimler
+- **Canlı işlem akışı:** 3 saniyede bir yenilenir, fraud işlemler kırmızıdır
+- **Fraud alarm paneli:** WebSocket ile anlık alarmlar
+- **Kullanıcı görünümü:** `user_id` ile işlem geçmişi
 
-- **Stat kartları** — Toplam işlem, fraud sayısı, fraud oranı
-- **Fraud Oranı Grafiği** — 15 saniyelik dilimler halinde son 5 dakika
-- **Canlı İşlem Akışı** — Tüm işlemler, fraud olanlar kırmızı
-- **Fraud Alarm Paneli** — WebSocket üzerinden anlık alertler
-- **Kullanıcı Görünümü** — user_id ile arama yaparak işlem geçmişi
+### Scriptler
 
-### Manuel İşlem Gönderme
+Scriptler varsayılan olarak Kubernetes adresine (`http://fraud.deneme/api`) istek atar. Compose için `API_URL` ver:
 
 ```bash
-bash manual-input.sh <user_id> <amount> <location>
-
-# Örnek
-bash manual-input.sh user_42 199.90 "Istanbul, TR"
+export API_URL=http://localhost:8000
 ```
 
-### Otomatik Test
+**Tek işlem gönder:**
 
 ```bash
-bash auto-test.sh --duration=60 --rate=2 --anomaly-chance=30
+./manual-input.sh user_42 199.90 "Istanbul, TR"
+```
 
-# Parametreler
-# --duration=<saniye>     Çalışma süresi (varsayılan: 60)
-# --rate=<istek/saniye>   Saniyedeki istek sayısı (varsayılan: 2)
-# --anomaly-chance=<%>    Anomali oluşturma olasılığı (varsayılan: 30)
+**Rastgele trafik ve anomali üret** (`curl` ve `bc` gerekir):
+
+```bash
+./auto-test.sh --duration=60 --rate=2 --anomaly-chance=30
+```
+
+| Parametre | Açıklama | Varsayılan |
+|-----------|----------|------------|
+| `--duration` | Çalışma süresi (saniye) | 60 |
+| `--rate` | Saniyede hedeflenen adım sayısı | 2 |
+| `--anomaly-chance` | Bir adımın anomali olma olasılığı (%) | 30 |
+
+Anomali adımı birden fazla istek gönderir:
+
+- **Velocity:** Aynı kullanıcıdan art arda 7 işlem
+- **Amount:** 3 küçük (10.00), ardından 7 büyük (500.00) işlem
+
+---
+
+## Yük Testi ve Otomatik Ölçekleme
+
+API için tanımlı HPA, ortalama CPU kullanımı %70'i aştığında pod sayısını 2'den en fazla 10'a çıkarır. `load-test.js`, 3 dakika boyunca kademeli olarak 200 sanal kullanıcıya ulaşan bir yük üretir.
+
+```bash
+# Terminal 1
+kubectl get hpa api-hpa -w
+
+# Terminal 2
+k6 run load-test.js
 ```
 
 ---
 
-## API Dokümantasyonu
+## Metrikler ve Grafana
 
-Tam interaktif dokümantasyon: `http://localhost:8000/docs`
+API, `/metrics` üzerinden Prometheus metrikleri yayınlar. Compose ile açılan Grafana'da "Fraud Detection Platform" dashboard'u otomatik yüklenir.
 
-### Endpoints
+| Panel | Durum |
+|-------|-------|
+| HTTP Request Rate | Çalışıyor |
+| Request Latency (p95) | Çalışıyor |
+| Fraud Detected Total | Metrik henüz API'de tanımlı değil |
+| Transactions Total | Metrik henüz API'de tanımlı değil |
+| Active WebSocket Connections | Metrik henüz API'de tanımlı değil |
 
-#### `POST /transactions`
-Yeni işlem oluşturur.
+Yapılandırma `monitoring/` altında hazırdır, `setup_monitoring.ps1` dosyasını çalıştırmaya gerek yoktur.
 
-**Request Body:**
+---
+
+## API
+
+Etkileşimli dokümantasyon: `/docs` (Kubernetes'te `/api/docs`). Aşağıdaki HTTP yolları Kubernetes'te `/api` önekiyle kullanılır, WebSocket yolu aynıdır.
+
+| Metot | Yol | Açıklama |
+|-------|-----|----------|
+| `POST` | `/transactions` | Yeni işlem oluşturur |
+| `GET` | `/transactions?limit=500` | Son işlemleri listeler |
+| `GET` | `/transactions/users/{user_id}` | Kullanıcının tüm işlemleri |
+| `GET` | `/health` | Veritabanı ve broker durumu |
+| `GET` | `/metrics` | Prometheus metrikleri |
+| `WS` | `/ws/transactions` | Fraud alarmları |
+
+### `POST /transactions`
+
 ```json
 {
   "user_id": "user_42",
@@ -223,44 +337,41 @@ Yeni işlem oluşturur.
   "timestamp": "2026-04-17T10:00:00Z"
 }
 ```
-`timestamp` opsiyonel — verilmezse sunucu zamanı kullanılır.
 
-**Response (201):**
+`timestamp` opsiyoneldir, verilmezse sunucu zamanı kullanılır. `amount` sıfırdan büyük olmalı ve en fazla 2 ondalık basamak içermelidir.
+
+**Yanıt (201):**
+
 ```json
 {
   "id": "550e8400-e29b-41d4-a716-446655440000",
   "user_id": "user_42",
   "amount": "199.90",
-  "timestamp": "2026-04-17T10:00:00+00:00",
+  "timestamp": "2026-04-17T10:00:00Z",
   "location": "Istanbul, TR",
   "is_fraud": false,
-  "created_at": "2026-04-17T10:00:00.123456+00:00"
+  "created_at": "2026-04-17T10:00:00.123456Z"
 }
 ```
 
-#### `GET /transactions?limit=500`
-Son işlemleri listeler.
-
-#### `GET /transactions/users/{user_id}`
-Belirli kullanıcının tüm işlemlerini getirir.
-
-#### `GET /health`
-Sistem sağlık durumu.
+### `GET /health`
 
 ```json
 {
   "status": "ok",
   "database": "ok",
-  "broker": "ok"
+  "broker": "ok",
+  "version": "0.1.0"
 }
 ```
 
-#### `WS /ws/transactions`
-WebSocket bağlantısı. Fraud tespit edildiğinde şu formatta mesaj iletilir:
+Bir bağımlılığa ulaşılamazsa ilgili alan `unavailable`, `status` ise `degraded` olur. HTTP kodu yine `200`'dür.
+
+### `WS /ws/transactions`
 
 ```json
 {
-  "transaction_id": "550e8400-...",
+  "transaction_id": "550e8400-e29b-41d4-a716-446655440000",
   "user_id": "user_42",
   "rules_violated": ["velocity", "amount"],
   "detected_at": "2026-04-17T10:00:01.500000+00:00"
@@ -269,39 +380,17 @@ WebSocket bağlantısı. Fraud tespit edildiğinde şu formatta mesaj iletilir:
 
 ---
 
-## MCP Dokümantasyonu
+## MCP Server
 
-MCP Server, AI ajanlarının sistemi sorgulamasını sağlar. `stdio` transport kullanır.
+AI ajanlarının sistemi sorgulamasını sağlar, `stdio` transport kullanır.
 
-### Araçlar
+| Araç | Açıklama |
+|------|----------|
+| `get_recent_frauds(limit=20)` | Son fraud işlemlerini listeler |
+| `check_user_status(user_id)` | Kullanıcının işlem özetini ve risk seviyesini döner |
 
-#### `get_recent_frauds(limit=20)`
-Son fraud işlemlerini listeler.
+**`check_user_status` örnek yanıtı:**
 
-**Parametreler:**
-- `limit` (int, opsiyonel): Döndürülecek maksimum kayıt sayısı. Varsayılan: 20.
-
-**Örnek yanıt:**
-```json
-[
-  {
-    "transaction_id": "550e8400-...",
-    "user_id": "user_42",
-    "amount": 500.0,
-    "location": "Istanbul, TR",
-    "timestamp": "2026-04-17T10:00:00+00:00",
-    "created_at": "2026-04-17T10:00:00.123456+00:00"
-  }
-]
-```
-
-#### `check_user_status(user_id)`
-Kullanıcının risk durumunu ve işlem özetini döndürür.
-
-**Parametreler:**
-- `user_id` (str, zorunlu): Sorgulanacak kullanıcı kimliği.
-
-**Örnek yanıt:**
 ```json
 {
   "user_id": "user_42",
@@ -310,21 +399,37 @@ Kullanıcının risk durumunu ve işlem özetini döndürür.
   "fraud_rate_pct": 8.0,
   "recent_24h": 45,
   "recent_velocity": 2,
-  "avg_amount": 185.50,
+  "avg_amount": 185.5,
   "risk": "LOW"
 }
 ```
 
-**Risk seviyeleri:**
-- `HIGH` — Fraud oranı ≥ %30 veya son dakikada 5+ işlem
-- `MEDIUM` — Fraud oranı ≥ %10
-- `LOW` — Diğer
+| Risk | Koşul |
+|------|-------|
+| `HIGH` | Fraud oranı ≥ %30 veya velocity penceresinde 5'ten fazla işlem |
+| `MEDIUM` | Fraud oranı ≥ %10 |
+| `LOW` | Diğer durumlar |
 
-### MCP Test Yöntemi
+**Bir MCP istemcisine bağlama** (Compose çalışırken):
+
+```json
+{
+  "mcpServers": {
+    "fraud-detection": {
+      "command": "docker",
+      "args": [
+        "compose", "-f", "/proje/yolu/docker-compose.yml",
+        "exec", "-T", "mcp", "python", "-m", "app.main"
+      ]
+    }
+  }
+}
+```
+
+**Araçları doğrudan deneme:**
 
 ```bash
-docker exec -it fraud-detection-mcp-1 python -c "
-import sys; sys.path.insert(0, '/srv')
+docker compose exec mcp python -c "
 from app.main import get_recent_frauds, check_user_status
 print(get_recent_frauds(limit=3))
 print(check_user_status('user_42'))
@@ -333,126 +438,81 @@ print(check_user_status('user_42'))
 
 ---
 
-## Script Kullanımı
+## CI
 
-### `manual-input.sh`
+`.github/workflows/ci.yml`, `main` branch'ine yapılan her push ve pull request'te çalışır:
 
-Tek bir işlemi manuel olarak sisteme gönderir.
-
-```bash
-bash manual-input.sh <user_id> <amount> <location>
-```
-
-| Parametre | Açıklama | Örnek |
-|-----------|----------|-------|
-| `user_id` | Kullanıcı kimliği | `user_42` |
-| `amount` | İşlem tutarı (> 0) | `199.90` |
-| `location` | Konum | `"Istanbul, TR"` |
-
-### `auto-test.sh`
-
-Rastgele kullanıcılar ve anomali senaryoları oluşturarak sistemi yükler.
-
-```bash
-bash auto-test.sh [--duration=60] [--rate=2] [--anomaly-chance=30]
-```
-
-| Parametre | Açıklama | Varsayılan |
-|-----------|----------|------------|
-| `--duration` | Çalışma süresi (saniye) | 60 |
-| `--rate` | Saniyedeki istek sayısı | 2 |
-| `--anomaly-chance` | Anomali senaryosu olasılığı (%) | 30 |
-
-**Anomali senaryoları:**
-- **Velocity** — Aynı kullanıcıdan 7 işlem arka arkaya
-- **Amount** — Önce 3 küçük işlem, ardından 7 büyük işlem (500.00)
+1. Tüm servisleri derler (`docker compose build`)
+2. Altyapıyı, API'yi ve Worker'ı başlatır
+3. `GET /health` ile smoke test yapar
+4. Ortamı temizler
 
 ---
 
-## CI/CD
+## Bilinen Sınırlamalar
 
-Proje, GitHub Actions ile otomatik CI pipeline'ına sahiptir. Her `main` branch'e push veya pull request açıldığında tetiklenir.
-
-### Pipeline Adımları
-
-1. **Checkout** — Kod repodan çekilir
-2. **Docker Buildx** — Multi-platform build ortamı kurulur
-3. **Build** — Tüm servisler (`docker compose build`) derlenir
-4. **Smoke Test** — Altyapı servisleri (db, rabbitmq, redis) ayağa kaldırılır, API başlatılır, `GET /health` endpoint'i kontrol edilir
-5. **Teardown** — Test ortamı temizlenir (`docker compose down -v`)
-
-### Workflow Dosyası
-
-`.github/workflows/ci.yml` — Her push'ta otomatik çalışır. GitHub Actions sekmesinden sonuçları takip edebilirsiniz.
-
-```yaml
-on:
-  push:
-    branches: [ main ]
-  pull_request:
-    branches: [ main ]
-```
+- **Compose'da dashboard:** Frontend `/api` ve `/ws` yollarını kendi host'undan ister. Kubernetes'te bunları Ingress yönlendirir, Compose'daki nginx'te ise bu yönlendirme yoktur.
+- **MCP bağımlılığı:** `backend/mcp/requirements.txt` içinde `pydantic` sürümü sabit değildir. `mcp==1.6.0`, `pydantic` 2.14 ile başlamaz. Geçici çözüm: dosyaya `pydantic==2.11.10` ekleyip imajı yeniden derlemek.
+- **Birden fazla API pod'u:** Tüm pod'lar aynı `fraud_alerts_queue`'yu tüketir, bu yüzden bir alarm yalnızca tek bir pod'a bağlı dashboard'lara anında ulaşır. Diğerleri fraud durumunu 3 saniyelik yenilemeyle işlem akışında görür.
+- **Kimlik bilgileri:** Helm chart'ındaki şifreler sabit geliştirme değerleridir. Production'da harici secret yönetimi kullanılmalıdır.
+- **Kubernetes'te izleme:** Prometheus ve Grafana henüz Helm chart'ında yer almıyor.
 
 ---
 
 ## Sorun Giderme
 
-### `docker compose up --build` başarısız
+**`fraud.deneme` açılmıyor**
 
 ```bash
-# Docker Desktop çalışıyor mu?
-docker info
-
-# Portlar kullanımda mı?
-# 8000, 3000, 5432, 5672, 15672, 6379 portlarını kontrol et
+kubectl get ingress
+kubectl get svc -n ingress-nginx     # EXTERNAL-IP dolu olmalı
+cat /tmp/minikube-tunnel.log
 ```
 
-### Frontend veri göstermiyor
+Tunnel sudo şifresi bekliyorsa ayrı bir terminalde `minikube tunnel` çalıştır.
+
+**Pod `ErrImagePull` veya `ImagePullBackOff` durumunda**
+
+İmajlar Minikube'un içinde değildir. `eval $(minikube docker-env)` komutunu çalıştırıp imajları aynı terminalde yeniden derle.
+
+**Kod değişikliği cluster'a yansımıyor**
 
 ```bash
-# API sağlık durumunu kontrol et
-curl http://localhost:8000/health
-
-# CORS sorunu olabilir — API'yi yeniden başlat
-docker compose restart api
+# İmajı yeniden derledikten sonra
+kubectl rollout restart deployment fraud-api
 ```
 
-### Worker fraud tespit etmiyor
+**HPA `<unknown>` gösteriyor**
 
 ```bash
-# Redis state'ini temizle (eski ortalamalar karışabilir)
-docker exec -it fraud-detection-redis-1 redis-cli FLUSHDB
-
-# Worker loglarını kontrol et
-docker compose logs worker --tail=50
+minikube addons enable metrics-server
+kubectl top pods
 ```
 
-### RabbitMQ bağlantı hatası
+**Worker fraud tespit etmiyor**
 
 ```bash
-# RabbitMQ hazır mı?
-docker compose logs rabbitmq --tail=20
+kubectl logs deploy/fraud-worker --tail=50     # Kubernetes
+docker compose logs worker --tail=50           # Compose
 
-# Tüm servisleri yeniden başlat
-docker compose restart
+# Redis state'ini sıfırla (tüm kullanıcı geçmişini siler)
+kubectl exec fraud-redis-0 -- redis-cli FLUSHDB
+docker compose exec redis redis-cli FLUSHDB
 ```
 
-### Script çalışmıyor (Windows)
+**Veritabanını incelemek**
 
 ```bash
-# CRLF satır sonu sorunu
-bash -c "sed -i 's/\r//' manual-input.sh auto-test.sh"
-
-# Sonra tekrar dene
-bash manual-input.sh user_42 100 "Istanbul, TR"
+kubectl exec -it fraud-db-0 -- psql -U fraud -d fraud_db      # Kubernetes
+docker compose exec db psql -U fraud -d fraud_db              # Compose
 ```
 
-### Postgres bağlantısı
+```sql
+SELECT id, user_id, amount, is_fraud FROM transactions ORDER BY created_at DESC LIMIT 10;
+```
+
+**Scriptler Windows'ta çalışmıyor (CRLF)**
 
 ```bash
-# Veritabanına bağlan
-docker exec -it fraud-detection-db-1 psql -U fraud -d fraud_db
-
-# İşlemleri listele
-SELECT id, user_id, amount, is_fraud FROM transactions LIMIT 10;
+sed -i 's/\r$//' *.sh
 ```
